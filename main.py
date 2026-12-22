@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import sys
+import time
 import urllib.parse
 
 from dotenv import load_dotenv
@@ -61,7 +62,15 @@ PROXY_FILE = "socks5.txt"
 MTPROTO_FILE = "mtproto.txt"
 
 MAX_BOT_SIZE = 50 * 1024 * 1024
-DOWNLOAD_TIMEOUT = 180
+# DOWNLOAD_TIMEOUT = 180
+DOWNLOAD_TIMEOUT = 900
+
+# Сколько сбоев подряд должно быть, чтобы переключить прокси
+PROXY_FAIL_THRESHOLD = 2
+
+# Минимальный интервал между попытками переключения (секунды),
+# чтобы не спамить при полном отказе всех прокси
+SWITCH_COOLDOWN = 60
 
 CHANNELS = [-1001461849007]
 
@@ -328,7 +337,174 @@ async def test_proxy(proxy_tuple):
                 pass
 
 
+# ============================================================
+# ГЛОБАЛЬНОЕ СОСТОЯНИЕ КЛИЕНТОВ И ПРОКСИ
+# ============================================================
+
+user_client = None
+bot_client = None
+current_proxy = None
+all_proxies = []          # все распознанные прокси
+failed_proxies = set()    # (host, port) помеченных как битые
+failure_counts = {}       # (host, port) -> число сбоев
+last_switch_attempt_ts = 0.0
+
+
+def proxy_key(proxy):
+    """Уникальный ключ прокси (хост, порт)."""
+    return (proxy[1], proxy[2])
+
+
+def mark_proxy_failure(proxy):
+    """Увеличивает счётчик сбоев прокси. После порога — помечает битым."""
+    if proxy is None:
+        return
+
+    key = proxy_key(proxy)
+    failure_counts[key] = failure_counts.get(key, 0) + 1
+
+    logger.warning(
+        f"Прокси {key[0]}:{key[1]} получил сбой "
+        f"({failure_counts[key]}/{PROXY_FAIL_THRESHOLD})"
+    )
+
+    if failure_counts[key] >= PROXY_FAIL_THRESHOLD:
+        failed_proxies.add(key)
+        logger.error(
+            f"Прокси {key[0]}:{key[1]} помечен как НЕРАБОЧИЙ "
+            f"после {PROXY_FAIL_THRESHOLD} сбоев подряд"
+        )
+
+
+def reset_proxy_failure(proxy):
+    """Сбрасывает счётчик сбоев (после успешной операции)."""
+    if proxy is None:
+        return
+    failure_counts[proxy_key(proxy)] = 0
+
+
+async def connect_clients_with_proxy(proxy):
+    """
+    Создаёт новые клиенты с указанным прокси и авторизует их.
+    Только ПОСЛЕ успешной авторизации отключает старые клиенты
+    и подменяет глобальные переменные.
+
+    Если создание/авторизация новых клиентов падает — старые
+    клиенты остаются живыми, глобалы не обнуляются.
+    """
+    global user_client, bot_client, current_proxy
+
+    kwargs = build_client_kwargs(proxy)
+
+    new_user = TelegramClient("user_session", **kwargs)
+    new_bot = TelegramClient("bot_session", **kwargs)
+
+    # 1. Пытаемся поднять новых клиентов, НЕ трогая старых
+    try:
+        await new_user.start()
+        logger.info(
+            f"user_client успешно авторизован "
+            f"(прокси {proxy[1]}:{proxy[2]})"
+        )
+
+        await new_bot.start(bot_token=BOT_TOKEN)
+        logger.info(
+            f"bot_client успешно авторизован "
+            f"(прокси {proxy[1]}:{proxy[2]})"
+        )
+
+    except Exception:
+        # Что-то упало — чистим то, что успели создать,
+        # и пробрасываем исключение наверх.
+        # Старые клиенты остаются живыми.
+        for client in (new_user, new_bot):
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        raise
+
+    # 2. Новые клиенты готовы — теперь можно отключить старых
+    old_user, old_bot = user_client, bot_client
+
+    user_client = new_user
+    bot_client = new_bot
+    current_proxy = proxy
+
+    for old in (old_user, old_bot):
+        if old is not None:
+            try:
+                await old.disconnect()
+            except Exception as error:
+                logger.warning(
+                    f"Ошибка отключения старого клиента: {error}"
+                )
+
+
+async def switch_to_next_proxy():
+    """
+    Ищет следующий рабочий прокси (исключая битые и текущий),
+    пересоздаёт клиентов с ним.
+    Возвращает True, если удалось переключиться.
+    """
+    global current_proxy
+
+    current_key = proxy_key(current_proxy) if current_proxy else None
+
+    candidates = [
+        p for p in all_proxies
+        if proxy_key(p) not in failed_proxies
+        and proxy_key(p) != current_key
+    ]
+
+    # Если все прокси «битые» — сбрасываем счётчики и пробуем заново
+    if not candidates:
+        logger.warning(
+            "Все прокси помечены как битые — сбрасываем "
+            "счётчики и пробуем снова"
+        )
+        failed_proxies.clear()
+        failure_counts.clear()
+        candidates = [
+            p for p in all_proxies
+            if proxy_key(p) != current_key
+        ]
+
+    if not candidates:
+        logger.error("Нет альтернативных прокси для переключения")
+        return False
+
+    random.shuffle(candidates)
+
+    for candidate in candidates:
+        logger.info(
+            f"Попытка переключения на {candidate[1]}:{candidate[2]} "
+            f"(тип {candidate[0]})"
+        )
+
+        if not await test_proxy(candidate):
+            mark_proxy_failure(candidate)
+            continue
+
+        try:
+            await connect_clients_with_proxy(candidate)
+            logger.info(
+                f"✅ Переключились на прокси "
+                f"{candidate[1]}:{candidate[2]}"
+            )
+            return True
+
+        except Exception as error:
+            logger.error(f"Не удалось переключиться: {error}")
+            mark_proxy_failure(candidate)
+
+    logger.error("Не удалось найти рабочий прокси для переключения")
+    return False
+
+
 async def find_working_proxy():
+    global all_proxies
+
     lines = []
 
     for path in (PROXY_FILE, MTPROTO_FILE):
@@ -338,31 +514,22 @@ async def find_working_proxy():
 
     if not lines:
         logger.error(
-            f"Файлы {PROXY_FILE} и {MTPROTO_FILE} не найдены "
-            "или пусты."
+            f"Файлы {PROXY_FILE} и {MTPROTO_FILE} не найдены или пусты."
         )
         return None
 
     logger.info(
-        f"Файл {PROXY_FILE} существует: "
-        f"{os.path.exists(PROXY_FILE)}"
+        f"Файл {PROXY_FILE} существует: {os.path.exists(PROXY_FILE)}"
     )
-
     logger.info(
-        f"Файл {MTPROTO_FILE} существует: "
-        f"{os.path.exists(MTPROTO_FILE)}"
+        f"Файл {MTPROTO_FILE} существует: {os.path.exists(MTPROTO_FILE)}"
     )
-
-    logger.info(
-        f"Всего строк в списке lines: {len(lines)}"
-    )
+    logger.info(f"Всего строк в списке lines: {len(lines)}")
 
     for index, line in enumerate(lines, start=1):
         logger.info(f"Строка {index}: {line!r}")
 
     random.shuffle(lines)
-
-    # Не скрываем ошибки Telethon во время диагностики.
     logging.getLogger("telethon").setLevel(logging.INFO)
 
     valid_proxies = []
@@ -370,13 +537,11 @@ async def find_working_proxy():
 
     for line in lines:
         proxy = parse_proxy_line(line)
-
         if proxy is None:
             logger.warning(
                 f"Не удалось распознать прокси: {line.strip()}"
             )
             continue
-
         valid_proxies.append(proxy)
         tasks.append(test_proxy(proxy))
 
@@ -384,26 +549,24 @@ async def find_working_proxy():
         logger.error("В списках нет распознаваемых прокси.")
         return None
 
+    # >>> ВАЖНО: сохраняем ВСЕ прокси для будущего переключения
+    all_proxies = list(valid_proxies)
+
     results = await asyncio.gather(*tasks)
 
     for index, is_working in enumerate(results):
         if not is_working:
             continue
-
         proxy = valid_proxies[index]
-
         logger.info(
             f"Найден рабочий {proxy[0]}-прокси: "
             f"{proxy[1]}:{proxy[2]}"
         )
-
         return proxy
 
     logger.error(
-        "Ни один SOCKS5 или MTProto-прокси "
-        "не оказался рабочим."
+        "Ни один SOCKS5 или MTProto-прокси не оказался рабочим."
     )
-
     return None
 
 
@@ -591,8 +754,15 @@ async def send_media_via_media_ref(
 # ОБРАБОТКА ПОСТОВ
 # ============================================================
 
-async def forward_latest_posts(user_client, bot_client):
+async def forward_latest_posts():
+    # Используем глобальные user_client и bot_client
+    global last_switch_attempt_ts
+
+    consecutive_failures = 0
+
     while True:
+        proxy_switched = False
+
         for channel in CHANNELS:
             try:
                 entity = await user_client.get_entity(channel)
@@ -606,7 +776,6 @@ async def forward_latest_posts(user_client, bot_client):
                 ):
                     if message.date < START_DATE:
                         break
-
                     messages.append(message)
 
                 messages.reverse()
@@ -635,28 +804,20 @@ async def forward_latest_posts(user_client, bot_client):
                         continue
 
                     caption = (message.message or "").strip()
-
                     source = (
-                        f"\n\nИсточник: "
-                        f"https://t.me/c/"
-                        f"{str(channel).replace('-100', '')}/"
-                        f"{message.id}"
+                        f"\n\nИсточник: https://t.me/c/"
+                        f"{str(channel).replace('-100', '')}/{message.id}"
                     )
-
-                    full_caption = truncate_text(
-                        caption,
-                        source,
-                        1024,
-                    )
+                    full_caption = truncate_text(caption, source, 1024)
 
                     success = False
                     max_id_in_album = message.id
+                    was_media_failure = False
 
                     if message.media:
                         try:
                             if message.grouped_id:
                                 album = [message]
-
                                 async for album_message in (
                                     user_client.iter_messages(
                                         entity,
@@ -671,27 +832,16 @@ async def forward_latest_posts(user_client, bot_client):
                                     ):
                                         album.append(album_message)
 
-                                album.sort(
-                                    key=lambda item: item.id
-                                )
-
-                                processed_groups.add(
-                                    message.grouped_id
-                                )
-
+                                album.sort(key=lambda item: item.id)
+                                processed_groups.add(message.grouped_id)
                                 max_id_in_album = max(
                                     item.id for item in album
                                 )
-
                             else:
                                 album = [message]
 
                             media_size = 0
-
-                            if (
-                                message.document
-                                and message.document.size
-                            ):
+                            if message.document and message.document.size:
                                 media_size = message.document.size
 
                             if (
@@ -699,28 +849,28 @@ async def forward_latest_posts(user_client, bot_client):
                                 and len(album) == 1
                             ):
                                 success = await send_media_via_media_ref(
-                                    user_client,
-                                    message,
-                                    full_caption,
+                                    user_client, message, full_caption
                                 )
-
+                                if not success:
+                                    was_media_failure = True
                             else:
                                 files_data = []
+                                all_downloaded = True
 
                                 for album_message in album:
                                     file_object, filename = (
                                         await download_media_bytes(
-                                            user_client,
-                                            album_message,
+                                            user_client, album_message
                                         )
                                     )
-
                                     if file_object:
                                         files_data.append(
                                             (file_object, filename)
                                         )
+                                    else:
+                                        all_downloaded = False
 
-                                if files_data:
+                                if files_data and all_downloaded:
                                     success = await send_media_safely(
                                         user_client,
                                         bot_client,
@@ -728,6 +878,8 @@ async def forward_latest_posts(user_client, bot_client):
                                         files_data,
                                         full_caption,
                                     )
+                                else:
+                                    was_media_failure = True
 
                                 for file_object, _ in files_data:
                                     try:
@@ -740,25 +892,28 @@ async def forward_latest_posts(user_client, bot_client):
                                 f"[MAIN] Ошибка медиа "
                                 f"id={message.id}: {error}"
                             )
+                            was_media_failure = True
 
                     elif full_caption:
                         try:
                             await bot_client.send_message(
-                                TARGET_CHAT_ID,
-                                full_caption,
+                                TARGET_CHAT_ID, full_caption
                             )
                             success = True
-
                         except FloodWaitError as error:
                             await asyncio.sleep(error.seconds)
-
                         except Exception as error:
                             logger.error(
                                 f"[SEND] Ошибка текста "
                                 f"id={message.id}: {error}"
                             )
 
+                    # =================================================
+                    # Учёт сбоев и переключение прокси
+                    # =================================================
                     if success:
+                        consecutive_failures = 0
+                        reset_proxy_failure(current_proxy)
                         last_post_ids[channel] = max_id_in_album
                         save_last_ids(last_post_ids)
                     else:
@@ -767,16 +922,62 @@ async def forward_latest_posts(user_client, bot_client):
                             "не обработан."
                         )
 
+                        if was_media_failure:
+                            consecutive_failures += 1
+                            mark_proxy_failure(current_proxy)
+
+                            if (
+                                consecutive_failures
+                                >= PROXY_FAIL_THRESHOLD
+                            ):
+                                now = time.time()
+
+                                if (
+                                    now - last_switch_attempt_ts
+                                    >= SWITCH_COOLDOWN
+                                ):
+                                    last_switch_attempt_ts = now
+
+                                    logger.warning(
+                                        f"⚠ Сбоев подряд: "
+                                        f"{consecutive_failures}. "
+                                        "Переключаем прокси..."
+                                    )
+
+                                    if await switch_to_next_proxy():
+                                        consecutive_failures = 0
+                                        proxy_switched = True
+                                        break  # выходим из цикла сообщений
+                                    else:
+                                        logger.warning(
+                                            "Переключение не удалось — "
+                                            "продолжаем со старым прокси "
+                                            f"({current_proxy[1]}:"
+                                            f"{current_proxy[2]})"
+                                        )
+                                else:
+                                    logger.debug(
+                                        "Пропускаем переключение — "
+                                        "cooldown ещё не истёк"
+                                    )
+
+                if proxy_switched:
+                    break  # выходим из цикла каналов
+
             except Exception as error:
                 logger.error(
                     f"Ошибка при обработке канала {channel}: {error}",
                     exc_info=True,
                 )
 
-        logger.info(
-            "Цикл завершен. Ожидание 300 секунд."
-        )
+        if proxy_switched:
+            logger.info(
+                "Прокси переключён — повторяем цикл немедленно "
+                "(необработанный пост будет взят заново)"
+            )
+            continue  # не спим, сразу продолжаем
 
+        logger.info("Цикл завершен. Ожидание 300 секунд.")
         await asyncio.sleep(300)
 
 
@@ -791,69 +992,32 @@ async def main():
 
     if not working_proxy:
         logger.error(
-            "Не удалось найти рабочий прокси. "
-            "Завершение работы."
+            "Не удалось найти рабочий прокси. Завершение работы."
         )
         return
 
     logger.info(
-        f"Выбран прокси: "
-        f"{working_proxy[1]}:{working_proxy[2]}"
+        f"Выбран прокси: {working_proxy[1]}:{working_proxy[2]}"
     )
 
     if working_proxy[0] == "mtproto":
         original_secret = working_proxy[3]
-        normalized_secret = normalize_mtproto_secret(
-            original_secret
-        )
-
+        normalized_secret = normalize_mtproto_secret(original_secret)
         logger.info("Тип прокси: MTProto")
-        logger.info(
-            f"Исходная длина секрета: "
-            f"{len(original_secret)}"
-        )
+        logger.info(f"Исходная длина секрета: {len(original_secret)}")
         logger.info(
             f"Нормализованная длина секрета: "
             f"{len(normalized_secret)}"
         )
-
     else:
         logger.info("Тип прокси: SOCKS5")
 
-    client_kwargs = build_client_kwargs(working_proxy)
-
-    user_client = TelegramClient(
-        "user_session",
-        **client_kwargs,
-    )
-
-    bot_client = TelegramClient(
-        "bot_session",
-        **client_kwargs,
-    )
-
     try:
-        await user_client.start()
-        logger.info(
-            "user_client успешно авторизован"
-        )
-
-        await bot_client.start(
-            bot_token=BOT_TOKEN
-        )
-        logger.info(
-            "bot_client успешно авторизован"
-        )
-
-        await forward_latest_posts(
-            user_client,
-            bot_client,
-        )
+        await connect_clients_with_proxy(working_proxy)
+        await forward_latest_posts()
 
     except KeyboardInterrupt:
-        logger.info(
-            "Парсер остановлен пользователем"
-        )
+        logger.info("Парсер остановлен пользователем")
 
     except Exception as error:
         logger.error(
@@ -862,8 +1026,16 @@ async def main():
         )
 
     finally:
-        await user_client.disconnect()
-        await bot_client.disconnect()
+        if user_client is not None:
+            try:
+                await user_client.disconnect()
+            except Exception:
+                pass
+        if bot_client is not None:
+            try:
+                await bot_client.disconnect()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
